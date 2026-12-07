@@ -1,0 +1,9 @@
+services:
+  deswin-contact-api:
+    build: .
+    container_name: deswin-contact-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:5080:8080"
