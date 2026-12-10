@@ -14,7 +14,10 @@ builder.WebHost.ConfigureKestrel(options =>
 });
 
 builder.Services.Configure<SmtpSettings>(builder.Configuration.GetSection("Smtp"));
+builder.Services.Configure<OutboxSettings>(builder.Configuration.GetSection("Outbox"));
 builder.Services.AddSingleton<ContactEmailSender>();
+builder.Services.AddSingleton<ContactOutbox>();
+builder.Services.AddHostedService<ContactOutboxWorker>();
 
 var allowedOrigins = builder.Configuration
     .GetSection("Cors:AllowedOrigins")
@@ -61,35 +64,52 @@ builder.Services.AddRateLimiter(options =>
 var app = builder.Build();
 
 // Trust forwarded headers from the local reverse proxy (loopback is trusted by default).
-app.UseForwardedHeaders(new ForwardedHeadersOptions
+var forwardedHeaders = new ForwardedHeadersOptions
 {
     ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto
-});
+};
+
+// In Docker the request arrives from the Nginx container, not from loopback.
+// The API port is never published publicly, so its only reachable client is that proxy.
+if (!app.Environment.IsDevelopment())
+{
+    forwardedHeaders.KnownIPNetworks.Clear();
+    forwardedHeaders.KnownProxies.Clear();
+}
+
+app.UseForwardedHeaders(forwardedHeaders);
 
 app.UseCors("Website");
 app.UseRateLimiter();
 
-app.MapGet("/health", () => Results.Ok(new
+app.MapGet("/health", async (ContactOutbox outbox, CancellationToken cancellationToken) =>
 {
-    status = "ok",
-    application = "DESWIN Contact API",
-    runtime = Environment.Version.ToString()
-}));
+    var pending = (await outbox.GetPendingAsync(cancellationToken)).Count;
+
+    return Results.Ok(new
+    {
+        status = "ok",
+        application = "DESWIN Contact API",
+        runtime = Environment.Version.ToString(),
+        outboxPending = pending
+    });
+});
 
 app.MapPost("/api/contact", async (
     ContactRequest request,
     HttpContext context,
+    ContactOutbox outbox,
     ContactEmailSender emailSender,
     ILogger<Program> logger) =>
 {
     logger.LogInformation("Received contact form request.");
 
-    // Honeypot: return a success response to bots, but do not send an email.
-    // if (!string.IsNullOrWhiteSpace(request.Website))
-    // {
-    //     logger.LogInformation("Contact form honeypot was triggered; email sending was skipped.");
-    //     return Results.Accepted(value: new { status = "accepted" });
-    // }
+    // Honeypot: return a success response to bots, but do not store or send anything.
+    if (!string.IsNullOrWhiteSpace(request.Website))
+    {
+        logger.LogInformation("Contact form honeypot was triggered; submission was discarded.");
+        return Results.Accepted(value: new { status = "accepted" });
+    }
 
     var validationErrors = Validate(request);
     if (validationErrors.Count > 0)
@@ -98,25 +118,40 @@ app.MapPost("/api/contact", async (
         return Results.ValidationProblem(validationErrors);
     }
 
+    // Persist first: a submission is never lost, even when the mailbox is not configured yet.
+    string queuedPath;
     try
     {
-        logger.LogInformation("Contact form passed validation; calling the SMTP sender.");
+        queuedPath = await outbox.SaveAsync(request, context.RequestAborted);
+        logger.LogInformation("Contact form submission saved to the outbox.");
+    }
+    catch (Exception exception)
+    {
+        logger.LogError(exception, "Failed to persist DESWIN contact request to the outbox.");
+        return Results.Problem(
+            title: "Не удалось сохранить заявку",
+            detail: "Попробуйте ещё раз или свяжитесь с нами по телефону.",
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    // Try to email immediately for fast feedback. On failure the worker retries later.
+    try
+    {
         await emailSender.SendAsync(request, context.RequestAborted);
+        await outbox.MarkSentAsync(queuedPath, context.RequestAborted);
         logger.LogInformation("DESWIN contact request was sent to the configured mailbox.");
-        return Results.Accepted(value: new { status = "accepted" });
+        return Results.Accepted(value: new { status = "sent" });
     }
     catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
     {
+        // The submission is already queued; leave it for the background worker.
         throw;
     }
     catch (Exception exception)
     {
         // Do not log request content or expose SMTP credentials/server diagnostics to clients.
-        logger.LogError(exception, "Failed to send DESWIN contact request via SMTP.");
-        return Results.Problem(
-            title: "Не удалось отправить заявку",
-            detail: "Почтовый сервис временно недоступен. Попробуйте ещё раз позже или свяжитесь с нами по телефону.",
-            statusCode: StatusCodes.Status503ServiceUnavailable);
+        logger.LogWarning(exception, "SMTP delivery failed; the contact request stays queued for retry.");
+        return Results.Accepted(value: new { status = "queued" });
     }
 })
 .RequireRateLimiting("ContactForm");

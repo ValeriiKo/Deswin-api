@@ -10,5 +10,10 @@ WORKDIR /app
 COPY --from=build /app/publish ./
 ENV ASPNETCORE_URLS=http://+:8080
 EXPOSE 8080
+
+# Durable outbox for submissions. The base image user ($APP_UID) must be able to write here.
+RUN mkdir -p /app/outbox && chown -R $APP_UID:$APP_UID /app/outbox
+VOLUME ["/app/outbox"]
+
 USER $APP_UID
 ENTRYPOINT ["dotnet", "Deswin.ContactApi.dll"]
